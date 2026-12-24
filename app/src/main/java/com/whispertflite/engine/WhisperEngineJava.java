@@ -40,12 +40,13 @@ public class WhisperEngineJava implements WhisperEngine {
     }
 
     @Override
-    public boolean isInitialized() {
+    public synchronized boolean isInitialized() {
         return mIsInitialized;
     }
 
     @Override
-    public void initialize(String modelPath, String vocabPath, boolean multilingual) throws IOException {
+    public synchronized void initialize(String modelPath, String vocabPath, boolean multilingual) throws IOException {
+        deinitialize();
         // Load model
         loadModel(modelPath);
         Log.d(TAG, "Model is loaded..." + modelPath);
@@ -64,19 +65,19 @@ public class WhisperEngineJava implements WhisperEngine {
 
     // Unload the model by closing the interpreter
     @Override
-    public void deinitialize() {
-        if (mInterpreter != null) {
-            mInterpreter.setCancelled(true);
-            mInterpreter.close();
-            mInterpreter = null; // Optional: Set to null to avoid accidental reuse
-        }
+    public synchronized void deinitialize() {
+        mIsInitialized = false;
+        Interpreter interpreter = mInterpreter;
+        mInterpreter = null;
+        if (interpreter != null) interpreter.close();
     }
 
     @Override
-    public WhisperResult processRecordBuffer(Whisper.Action mAction, int mLangToken) {
+    public synchronized WhisperResult processRecordBuffer(Whisper.Action mAction, int mLangToken, byte[] audio) {
+        if (!mIsInitialized) throw new IllegalStateException("Model not initialized");
         // Calculate Mel spectrogram
         Log.d(TAG, "Calculating Mel spectrogram...");
-        float[] melSpectrogram = getMelSpectrogram();
+        float[] melSpectrogram = getMelSpectrogram(audio);
         Log.d(TAG, "Mel spectrogram is calculated...!");
 
         // Perform inference
@@ -89,11 +90,11 @@ public class WhisperEngineJava implements WhisperEngine {
 
     // Load TFLite model
     private void loadModel(String modelPath) throws IOException {
-        FileInputStream fileInputStream = new FileInputStream(modelPath);
-        FileChannel fileChannel = fileInputStream.getChannel();
-        long startOffset = 0;
-        long declaredLength = fileChannel.size();
-        ByteBuffer tfliteModel = fileChannel.map(FileChannel.MapMode.READ_ONLY, startOffset, declaredLength);
+        ByteBuffer tfliteModel;
+        try (FileInputStream fileInputStream = new FileInputStream(modelPath);
+             FileChannel fileChannel = fileInputStream.getChannel()) {
+            tfliteModel = fileChannel.map(FileChannel.MapMode.READ_ONLY, 0, fileChannel.size());
+        }
 
         // Set the number of threads for inference
         Interpreter.Options options = new Interpreter.Options();
@@ -104,9 +105,9 @@ public class WhisperEngineJava implements WhisperEngine {
         mInterpreter = new Interpreter(tfliteModel, options);
     }
 
-    private float[] getMelSpectrogram() {
+    private float[] getMelSpectrogram(byte[] audio) {
         // Get samples in PCM_FLOAT format
-        float[] samples = RecordBuffer.getSamples();
+        float[] samples = RecordBuffer.getSamples(audio);
 
         int fixedInputSize = WhisperUtil.WHISPER_SAMPLE_RATE * WhisperUtil.WHISPER_CHUNK_SIZE;
         float[] inputSamples = new float[fixedInputSize];

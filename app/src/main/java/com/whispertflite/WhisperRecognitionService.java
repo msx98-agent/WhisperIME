@@ -18,13 +18,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 import android.speech.RecognitionService;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.util.Log;
-import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
 import androidx.preference.PreferenceManager;
@@ -41,230 +39,184 @@ import java.util.ArrayList;
 
 public class WhisperRecognitionService extends RecognitionService {
     private static final String TAG = "WhisperRecognitionService";
-    private Recorder mRecorder = null;
-    private Whisper mWhisper = null;
-    private File sdcardDataFolder = null;
-    private File selectedTfliteFile = null;
-    private boolean recognitionCancelled = false;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    // All session transitions happen on the main thread; workers post events
+    // tied to their original session rather than referencing mutable model fields.
+    private Session current;
 
-    private boolean speechStarted;
-    private SharedPreferences sp = null;
+    private static final class Session {
+        final Callback callback;
+        final Whisper model;
+        final Recorder recorder;
+        final boolean simpleChinese;
+        boolean speechStarted;
+        boolean processing;
 
-    @Override
-    protected void onStartListening(Intent recognizerIntent, Callback callback) {
-        speechStarted = false;
-        String targetLang = recognizerIntent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE);
-        ParcelFileDescriptor audioExtra = recognizerIntent.getParcelableExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE);
-        if (audioExtra != null) {
-            Log.w(TAG, "EXTRA_AUDIO_SOURCE not supported");
-            try {
-                callback.error(SpeechRecognizer.ERROR_CLIENT); // or define a custom error code
-                new Handler(Looper.getMainLooper()).post(() ->
-                        Toast.makeText(this, "EXTRA_AUDIO_SOURCE not supported", Toast.LENGTH_SHORT).show()
-                );
-            } catch (RemoteException e) {
-                throw new RuntimeException(e);
-            }
-            return; // Stop further processing
+        Session(Callback callback, Whisper model, Recorder recorder, boolean simpleChinese) {
+            this.callback = callback;
+            this.model = model;
+            this.recorder = recorder;
+            this.simpleChinese = simpleChinese;
         }
-        sp = PreferenceManager.getDefaultSharedPreferences(this);
-        String langCode = sp.getString("recognitionServiceLanguage", "auto");
-        int langToken = InputLang.getIdForLanguage(InputLang.getLangList(),langCode);
-        Log.d(TAG,"default langToken " + langToken);
-
-        if (targetLang != null) {
-            Log.d(TAG,"StartListening in " + targetLang);
-            langCode = targetLang.split("[-_]")[0].toLowerCase();   //support both de_DE and de-DE
-            langToken = InputLang.getIdForLanguage(InputLang.getLangList(),langCode);
-        } else {
-            Log.d(TAG,"StartListening, no language specified");
-        }
-
-        if (!checkRecordPermission(callback)) return;
-
-        sdcardDataFolder = this.getExternalFilesDir(null);
-        selectedTfliteFile = new File(sdcardDataFolder, sp.getString("recognitionServiceModelName", MULTI_LINGUAL_TOP_WORLD_SLOW));
-
-        if (!selectedTfliteFile.exists()) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    callback.error(ERROR_LANGUAGE_UNAVAILABLE);
-                } else {
-                    callback.error(ERROR_CLIENT);
-                }
-            } catch (RemoteException e) {
-                throw new RuntimeException(e);
-            }
-        } else {
-            initModel(selectedTfliteFile, callback, langToken);
-
-            // Attribute microphone access to the requesting IME, with this service
-            // as the proxy. The caller and service remain subject to Android permissions.
-            Context recordingContext = this;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                recordingContext = createContext(new ContextParams.Builder()
-                        .setNextAttributionSource(callback.getCallingAttributionSource())
-                        .build());
-            }
-            mRecorder = new Recorder(recordingContext);
-            mRecorder.setLevelListener(level -> {
-                try {
-                    callback.rmsChanged(level);
-                } catch (RemoteException e) {
-                    Log.w(TAG, "Voice level callback disconnected", e);
-                }
-            });
-            mRecorder.setListener(message -> {
-                if (message.equals(Recorder.MSG_RECORDING)){
-                    speechStarted = true;
-                    try {
-                        callback.beginningOfSpeech();
-                    } catch (RemoteException e) {
-                        throw new RuntimeException(e);
-                    }
-                } else if (message.equals(Recorder.MSG_RECORDING_DONE)) {
-                    HapticFeedback.vibrate(this);
-                    try {
-                        callback.rmsChanged(-20.0f);
-                        if (!speechStarted && !recognitionCancelled) {
-                            callback.error(ERROR_SPEECH_TIMEOUT);
-                            return;
-                        }
-                    } catch (RemoteException e) {
-                        throw new RuntimeException(e);
-                    }
-                    try {
-                        if (!recognitionCancelled) callback.endOfSpeech();
-                    } catch (RemoteException e) {
-                        Log.w(TAG, "End of speech callback disconnected", e);
-                    }
-                    startTranscription();
-                } else if (message.equals(Recorder.MSG_RECORDING_ERROR)) {
-                    try {
-                        callback.error(ERROR_CLIENT);
-                    } catch (RemoteException e) {
-                        throw new RuntimeException(e);
-                    }
-                }
-            });
-
-            if (!mWhisper.isInProgress()) {
-                HapticFeedback.vibrate(this);
-                startRecording();
-                try {
-                    callback.readyForSpeech(new Bundle());
-                } catch (RemoteException e) {
-                    throw new RuntimeException(e);
-                }
-            }
-        }
-
     }
 
-    private void stopRecording() {
-        if (mRecorder != null && mRecorder.isInProgress()) {
-            mRecorder.stop();
+    @Override
+    protected void onStartListening(Intent intent, Callback callback) {
+        if (current != null) {
+            reportError(callback, SpeechRecognizer.ERROR_RECOGNIZER_BUSY);
+            return;
         }
+        if (intent.getParcelableExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE) != null) {
+            reportError(callback, ERROR_CLIENT);
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            reportError(callback, ERROR_INSUFFICIENT_PERMISSIONS);
+            return;
+        }
+        SharedPreferences sp = PreferenceManager.getDefaultSharedPreferences(this);
+        String langCode = sp.getString("recognitionServiceLanguage", "auto");
+        String requested = intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE);
+        if (requested != null) langCode = requested.split("[-_]")[0].toLowerCase(java.util.Locale.ROOT);
+        int langToken = InputLang.getIdForLanguage(InputLang.getLangList(), langCode);
+
+        File folder = getExternalFilesDir(null);
+        File modelFile = new File(folder, sp.getString("recognitionServiceModelName", MULTI_LINGUAL_TOP_WORLD_SLOW));
+        if (!modelFile.exists()) {
+            reportError(callback, Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? ERROR_LANGUAGE_UNAVAILABLE : ERROR_CLIENT);
+            return;
+        }
+
+        Context recordingContext = this;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            recordingContext = createContext(new ContextParams.Builder()
+                    .setNextAttributionSource(callback.getCallingAttributionSource()).build());
+        }
+        boolean multilingual = !modelFile.getName().endsWith(ENGLISH_ONLY_MODEL_EXTENSION);
+        File vocab = new File(folder, multilingual ? MULTILINGUAL_VOCAB_FILE : ENGLISH_ONLY_VOCAB_FILE);
+
+        Whisper whisper = new Whisper(this);
+        Recorder recorder = new Recorder(recordingContext);
+        Session session = new Session(callback, whisper, recorder,
+                sp.getBoolean("RecognitionServiceSimpleChinese", false));
+        current = session;
+        try {
+            whisper.loadModel(modelFile, vocab, multilingual);
+            if (!whisper.isModelLoaded()) {
+                fail(session, ERROR_CLIENT);
+                return;
+            }
+            whisper.setLanguage(langToken);
+            whisper.setListener(new Whisper.WhisperListener() {
+                @Override
+                public void onUpdateReceived(String message) {
+                    if (message.startsWith("Transcription failed"))
+                        handler.post(() -> fail(session, SpeechRecognizer.ERROR_SERVER));
+                }
+
+                @Override
+                public void onResultReceived(WhisperResult result) {
+                    handler.post(() -> finish(session, result));
+                }
+            });
+            recorder.setLevelListener(level -> handler.post(() -> {
+                if (current != session || session.processing) return;
+                try { callback.rmsChanged(level); }
+                catch (RemoteException e) { release(session); }
+            }));
+            recorder.setListener(message -> handler.post(() -> recordingEvent(session, message)));
+            recorder.initVad();
+            HapticFeedback.vibrate(this);
+            callback.readyForSpeech(new Bundle());
+            recorder.start();
+        } catch (SecurityException e) {
+            Log.w(TAG, "Speech permission error", e);
+            fail(session, ERROR_INSUFFICIENT_PERMISSIONS);
+        } catch (Exception e) {
+            Log.w(TAG, "Speech initialization failed", e);
+            fail(session, ERROR_CLIENT);
+        }
+    }
+
+    private void recordingEvent(Session session, String message) {
+        if (current != session || session.processing) return;
+        try {
+            if (message.equals(Recorder.MSG_RECORDING)) {
+                session.speechStarted = true;
+                session.callback.beginningOfSpeech();
+            } else if (message.equals(Recorder.MSG_RECORDING_DONE)) {
+                session.processing = true;
+                session.recorder.close();
+                HapticFeedback.vibrate(this);
+                if (!session.speechStarted) {
+                    fail(session, ERROR_SPEECH_TIMEOUT);
+                    return;
+                }
+                session.callback.rmsChanged(-20f);
+                session.callback.endOfSpeech();
+                session.model.setAction(Whisper.ACTION_TRANSCRIBE);
+                session.model.start(session.recorder.getRecordedAudio());
+            } else if (message.equals(Recorder.MSG_RECORDING_ERROR)) {
+                fail(session, SpeechRecognizer.ERROR_AUDIO);
+            }
+        } catch (RemoteException e) {
+            release(session);
+        }
+    }
+
+    private void finish(Session session, WhisperResult result) {
+        if (current != session) return;
+        if (result == null || result.getResult().trim().isEmpty()) {
+            fail(session, SpeechRecognizer.ERROR_NO_MATCH);
+            return;
+        }
+        String text = result.getResult();
+        if ("zh".equals(result.getLanguage()) && session.simpleChinese)
+            text = ZhConverterUtil.toSimple(text);
+        Bundle results = new Bundle();
+        ArrayList<String> list = new ArrayList<>();
+        list.add(text.trim());
+        results.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, list);
+
+        // Detach before notifying the client (which may immediately cancel/destroy).
+        release(session);
+        try { session.callback.results(results); }
+        catch (RemoteException e) { Log.w(TAG, "Result callback disconnected", e); }
+    }
+
+    private void fail(Session session, int code) {
+        if (current != session) return;
+        release(session);
+        reportError(session.callback, code);
+    }
+
+    private void reportError(Callback callback, int code) {
+        try { callback.error(code); }
+        catch (RemoteException e) { Log.w(TAG, "Error callback disconnected", e); }
+    }
+
+    private void release(Session session) {
+        if (current != session) return;
+        current = null;
+        session.recorder.close();
+        session.model.dispose();
     }
 
     @Override
     protected void onCancel(Callback callback) {
-        recognitionCancelled = true;
-        Log.d(TAG,"cancel");
-        stopRecording();
-        deinitModel();
+        if (current != null && current.callback == callback) release(current);
     }
 
     @Override
     protected void onStopListening(Callback callback) {
-        Log.d(TAG,"StopListening");
-        stopRecording();
-    }
-
-    // Model initialization
-    private void initModel(File modelFile, Callback callback, int langToken) {
-        boolean isMultilingualModel = !(modelFile.getName().endsWith(ENGLISH_ONLY_MODEL_EXTENSION));
-        String vocabFileName = isMultilingualModel ? MULTILINGUAL_VOCAB_FILE : ENGLISH_ONLY_VOCAB_FILE;
-        File vocabFile = new File(sdcardDataFolder, vocabFileName);
-
-        mWhisper = new Whisper(this);
-        mWhisper.loadModel(modelFile, vocabFile, isMultilingualModel);
-        Log.d(TAG, "Initialized: " + modelFile.getName());
-        mWhisper.setLanguage(langToken);
-        Log.d(TAG, "Language token " + langToken);
-        mWhisper.setListener(new Whisper.WhisperListener() {
-            @Override
-            public void onUpdateReceived(String message) { }
-
-            @Override
-            public void onResultReceived(WhisperResult whisperResult) {
-                if (whisperResult.getResult().trim().length() > 0){
-                    try {
-                        deinitModel();
-                        Bundle results = new Bundle();
-                        ArrayList<String> resultList = new ArrayList<>();
-
-                        String result = whisperResult.getResult();
-                        if (whisperResult.getLanguage().equals("zh")){
-                            boolean simpleChinese = sp.getBoolean("RecognitionServiceSimpleChinese",false);
-                            result = simpleChinese ? ZhConverterUtil.toSimple(result) : ZhConverterUtil.toTraditional(result);
-                        }
-
-                        resultList.add(result.trim());
-                        results.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, resultList);
-                        callback.results(results);
-                    } catch (RemoteException e) {
-                        throw new RuntimeException(e);
-                    }
-                } else {
-                    deinitModel();
-                    try {
-                        callback.error(SpeechRecognizer.ERROR_NO_MATCH);
-                    } catch (RemoteException e) {
-                        Log.w(TAG, "Recognition callback disconnected", e);
-                    }
-                }
-            }
-        });
-    }
-
-    private void startRecording() {
-        mRecorder.initVad();
-        mRecorder.start();
-        recognitionCancelled = false;
-    }
-
-    private void startTranscription() {
-        if (!recognitionCancelled){
-            mWhisper.setAction(Whisper.ACTION_TRANSCRIBE);
-            mWhisper.start();
-            Log.d(TAG,"Start Transcription");
-        }
+        if (current != null && current.callback == callback && !current.processing)
+            current.recorder.requestStop();
     }
 
     @Override
-    public void onDestroy (){
-        deinitModel();
+    public void onDestroy() {
+        if (current != null) release(current);
+        super.onDestroy();
     }
-    private void deinitModel() {
-        if (mWhisper != null) {
-            mWhisper.unloadModel();
-            mWhisper = null;
-        }
-    }
-
-    private boolean checkRecordPermission(Callback callback) {
-        int permission = ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO);
-        if (permission != PackageManager.PERMISSION_GRANTED){
-            Log.d(TAG,getString(R.string.need_record_audio_permission));
-            try {
-                callback.error(ERROR_INSUFFICIENT_PERMISSIONS);
-            } catch (RemoteException e) {
-                throw new RuntimeException(e);
-            }
-            return false;
-        }
-        return true;
-    }
-
 }

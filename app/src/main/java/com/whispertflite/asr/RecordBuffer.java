@@ -19,8 +19,12 @@ public class RecordBuffer {
 
     public static float[] getSamples() {
 
-        int numSamples = RecordBuffer.getOutputBuffer().length / 2;
-        ByteBuffer byteBuffer = ByteBuffer.wrap(RecordBuffer.getOutputBuffer());
+        return getSamples(getOutputBuffer());
+    }
+
+    public static float[] getSamples(byte[] audio) {
+        int numSamples = audio.length / 2;
+        ByteBuffer byteBuffer = ByteBuffer.wrap(audio);
         byteBuffer.order(ByteOrder.nativeOrder());
 
         // Convert audio data to PCM_FLOAT format

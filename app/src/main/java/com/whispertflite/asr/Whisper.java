@@ -42,6 +42,8 @@ public class Whisper {
     private final Lock taskLock = new ReentrantLock();
     private final Condition hasTask = taskLock.newCondition();
     private volatile boolean taskAvailable = false;
+    private volatile boolean disposed = false;
+    private byte[] taskAudio;
 
     public Whisper(Context context) {
         this.mWhisperEngine = new WhisperEngineJava(context);
@@ -70,6 +72,8 @@ public class Whisper {
         }
     }
 
+    public boolean isModelLoaded() { return mWhisperEngine.isInitialized(); }
+
     public String getCurrentModelPath(){
         return currentModelPath;
     }
@@ -88,12 +92,21 @@ public class Whisper {
     }
 
     public void start() {
-        if (!mInProgress.compareAndSet(false, true)) {
+        start(RecordBuffer.getOutputBuffer());
+    }
+
+    public void start(byte[] audio) {
+        if (disposed || !mInProgress.compareAndSet(false, true)) {
             Log.d(TAG, "Execution is already in progress...");
             return;
         }
         taskLock.lock();
         try {
+            if (disposed) {
+                mInProgress.set(false);
+                return;
+            }
+            taskAudio = audio;
             taskAvailable = true;
             hasTask.signal();
         } finally {
@@ -109,44 +122,60 @@ public class Whisper {
         return mInProgress.get();
     }
 
-    private void processRecordBufferLoop() {
-        while (!Thread.currentThread().isInterrupted()) {
-            taskLock.lock();
-            try {
-                while (!taskAvailable) {
-                    hasTask.await();
-                }
-                processRecordBuffer();
-                taskAvailable = false;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } finally {
-                taskLock.unlock();
-            }
+    // Permanent shutdown. The worker owns final model disposal, so a cancellation
+    // never closes the native interpreter while inference is running.
+    public void dispose() {
+        taskLock.lock();
+        try {
+            disposed = true;
+            taskAvailable = false;
+            taskAudio = null;
+            hasTask.signal();
+        } finally {
+            taskLock.unlock();
         }
     }
 
-    private void processRecordBuffer() {
+    private void processRecordBufferLoop() {
         try {
-            if (mWhisperEngine.isInitialized() && RecordBuffer.getOutputBuffer() != null) {
-                long startTime = System.currentTimeMillis();
-                sendUpdate(MSG_PROCESSING);
-
-                WhisperResult whisperResult = null;
-                synchronized (mWhisperEngine) {
-                    whisperResult = mWhisperEngine.processRecordBuffer(mAction, mLangToken);
+            while (true) {
+                byte[] audio;
+                taskLock.lock();
+                try {
+                    while (!taskAvailable && !disposed) hasTask.await();
+                    if (disposed) return;
+                    audio = taskAudio;
+                    taskAudio = null;
+                    taskAvailable = false;
+                } finally {
+                    taskLock.unlock();
                 }
-                sendResult(whisperResult);
-
-                long timeTaken = System.currentTimeMillis() - startTime;
-                Log.d(TAG, "Time Taken for transcription: " + timeTaken + "ms");
-                sendUpdate(MSG_PROCESSING_DONE);
-            } else {
-                sendUpdate("Engine not initialized or file path not set");
+                processRecordBuffer(audio);
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            mInProgress.set(false);
+            unloadModel();
+        }
+    }
+
+    private void processRecordBuffer(byte[] audio) {
+        try {
+            if (audio == null) throw new IllegalStateException("No recorded audio");
+            long startTime = System.currentTimeMillis();
+            sendUpdate(MSG_PROCESSING);
+            WhisperResult whisperResult;
+            synchronized (mWhisperEngine) {
+                if (disposed) return;
+                whisperResult = mWhisperEngine.processRecordBuffer(mAction, mLangToken, audio);
+            }
+            if (!disposed) sendResult(whisperResult);
+            Log.d(TAG, "Time Taken for transcription: " + (System.currentTimeMillis() - startTime) + "ms");
+            if (!disposed) sendUpdate(MSG_PROCESSING_DONE);
         } catch (Exception e) {
             Log.e(TAG, "Error during transcription", e);
-            sendUpdate("Transcription failed: " + e.getMessage());
+            if (!disposed) sendUpdate("Transcription failed: " + e.getMessage());
         } finally {
             mInProgress.set(false);
         }

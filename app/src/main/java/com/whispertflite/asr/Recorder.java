@@ -17,7 +17,6 @@ import com.konovalov.vad.webrtc.VadWebRTC;
 import com.konovalov.vad.webrtc.config.FrameSize;
 import com.konovalov.vad.webrtc.config.Mode;
 import com.konovalov.vad.webrtc.config.SampleRate;
-import com.whispertflite.R;
 
 import java.io.ByteArrayOutputStream;
 
@@ -55,6 +54,20 @@ public class Recorder {
     private final Object fileSavedLock = new Object();
 
     private volatile boolean shouldStartRecording = false;
+    private volatile boolean closed = false;
+    private volatile byte[] recordedAudio;
+    private boolean recordingPending;
+
+    public byte[] getRecordedAudio() { return recordedAudio; }
+
+    public void requestStop() { mInProgress.set(false); }
+
+    public void close() {
+        closed = true;
+        requestStop();
+        lock.lock();
+        try { hasTask.signal(); } finally { lock.unlock(); }
+    }
     private boolean useVAD = false;
     private VadWebRTC vad = null;
     private static final int VAD_FRAME_SIZE = 480;
@@ -75,13 +88,14 @@ public class Recorder {
 
 
     public void start() {
-        if (!mInProgress.compareAndSet(false, true)) {
+        if (closed || !mInProgress.compareAndSet(false, true)) {
             Log.d(TAG, "Recording is already in progress...");
             return;
         }
         lock.lock();
         try {
             Log.d(TAG, "Recording starts now");
+            synchronized (fileSavedLock) { recordingPending = true; }
             shouldStartRecording = true;
             hasTask.signal();
         } finally {
@@ -109,7 +123,7 @@ public class Recorder {
         // Wait for the recording thread to finish
         synchronized (fileSavedLock) {
             try {
-                fileSavedLock.wait(); // Wait until notified by the recording thread
+                while (recordingPending) fileSavedLock.wait();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt(); // Restore interrupted status
             }
@@ -130,9 +144,8 @@ public class Recorder {
         while (true) {
             lock.lock();
             try {
-                while (!shouldStartRecording) {
-                    hasTask.await();
-                }
+                while (!shouldStartRecording && !closed) hasTask.await();
+                if (!shouldStartRecording && closed) { closeVad(); return; }
                 shouldStartRecording = false;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -148,8 +161,21 @@ public class Recorder {
                 Log.e(TAG, "Recording error...", e);
                 sendUpdate(MSG_RECORDING_ERROR);
             } finally {
+                closeVad();
                 mInProgress.set(false);
+                synchronized (fileSavedLock) {
+                    recordingPending = false;
+                    fileSavedLock.notifyAll();
+                }
             }
+        }
+    }
+
+    private void closeVad() {
+        if (vad != null) {
+            useVAD = false;
+            vad.close();
+            vad = null;
         }
     }
 
@@ -171,9 +197,6 @@ public class Recorder {
         if (bufferSize < VAD_FRAME_SIZE * 2) bufferSize = VAD_FRAME_SIZE * 2;
 
         AudioManager audioManager = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
-        audioManager.startBluetoothSco();
-        audioManager.setBluetoothScoOn(true);
-
         AudioRecord.Builder builder = new AudioRecord.Builder()
                 .setAudioSource(audioSource)
                 .setAudioFormat(new AudioFormat.Builder()
@@ -186,96 +209,89 @@ public class Recorder {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setContext(mContext);
         }
-        AudioRecord audioRecord = builder.build();
-        audioRecord.startRecording();
-
-        // Calculate maximum byte counts for 30 seconds (for saving)
+        AudioRecord audioRecord = null;
         int bytesForThirtySeconds = sampleRateInHz * bytesPerSample * channels * 30;
-
-        ByteArrayOutputStream outputBuffer = new ByteArrayOutputStream(); // Output buffer; truncated to 30s before passing to RecordBuffer
-
-        byte[] audioData = new byte[bufferSize];
+        ByteArrayOutputStream outputBuffer = new ByteArrayOutputStream();
         int totalBytesRead = 0;
+        try {
+            audioManager.startBluetoothSco();
+            audioManager.setBluetoothScoOn(true);
+            audioRecord = builder.build();
+            audioRecord.startRecording();
 
-        boolean isSpeech;
-        boolean isRecording = false;
-        byte[] vadAudioBuffer = new byte[VAD_FRAME_SIZE * 2];  // One frame at 16-bit (480 samples × 2 bytes)
+            byte[] audioData = new byte[bufferSize];
+            boolean isSpeech;
+            boolean isRecording = false;
+            byte[] vadAudioBuffer = new byte[VAD_FRAME_SIZE * 2];  // One frame at 16-bit (480 samples × 2 bytes)
 
-        while (mInProgress.get() && totalBytesRead < bytesForThirtySeconds) { // Save all bytes read up to 30 seconds
-            int bytesRead = audioRecord.read(audioData, 0, VAD_FRAME_SIZE * 2);
-            if (bytesRead > 0) {
-                outputBuffer.write(audioData, 0, bytesRead);
-                totalBytesRead += bytesRead;
-                if (levelListener != null && bytesRead >= 2) {
-                    double sumSquares = 0;
-                    for (int i = 0; i + 1 < bytesRead; i += 2) {
-                        short sample = (short) ((audioData[i] & 0xff) | (audioData[i + 1] << 8));
-                        double normalized = sample / 32768.0;
-                        sumSquares += normalized * normalized;
-                    }
-                    double rms = Math.sqrt(sumSquares / (bytesRead / 2));
-                    double dbFS = 20 * Math.log10(Math.max(rms, 1e-6));
-                    // Conventional SpeechRecognizer meter range, derived from actual PCM.
-                    levelListener.accept((float) Math.max(-2.0, Math.min(10.0, (dbFS + 60.0) / 5.0 - 2.0)));
-                }
-            } else {
-                Log.d(TAG, "AudioRecord error, bytes read: " + bytesRead);
-                break;
-            }
-
-            if (useVAD){
-                byte[] outputBufferByteArray = outputBuffer.toByteArray();
-                if (outputBufferByteArray.length >= VAD_FRAME_SIZE * 2) {
-                    // Always use the last VAD_FRAME_SIZE * 2 bytes (16 bit) from outputBuffer for VAD
-                    System.arraycopy(outputBufferByteArray, outputBufferByteArray.length - VAD_FRAME_SIZE * 2, vadAudioBuffer, 0, VAD_FRAME_SIZE * 2);
-
-                    isSpeech = vad.isSpeech(vadAudioBuffer);
-                    if (isSpeech) {
-                        if (!isRecording) {
-                            Log.d(TAG, "VAD Speech detected: recording starts");
-                            sendUpdate(MSG_RECORDING);
+            while (mInProgress.get() && totalBytesRead < bytesForThirtySeconds) { // Save all bytes read up to 30 seconds
+                int bytesRead = audioRecord.read(audioData, 0, VAD_FRAME_SIZE * 2);
+                if (bytesRead > 0) {
+                    outputBuffer.write(audioData, 0, bytesRead);
+                    totalBytesRead += bytesRead;
+                    if (levelListener != null && bytesRead >= 2) {
+                        double sumSquares = 0;
+                        for (int i = 0; i + 1 < bytesRead; i += 2) {
+                            short sample = (short) ((audioData[i] & 0xff) | (audioData[i + 1] << 8));
+                            double normalized = sample / 32768.0;
+                            sumSquares += normalized * normalized;
                         }
-                        isRecording = true;
-                    } else {
-                        if (isRecording) {
-                            isRecording = false;
-                            mInProgress.set(false);
+                        double rms = Math.sqrt(sumSquares / (bytesRead / 2));
+                        double dbFS = 20 * Math.log10(Math.max(rms, 1e-6));
+                        // Conventional SpeechRecognizer meter range, derived from actual PCM.
+                        levelListener.accept((float) Math.max(-2.0, Math.min(10.0, (dbFS + 60.0) / 5.0 - 2.0)));
+                    }
+                } else {
+                    Log.d(TAG, "AudioRecord error, bytes read: " + bytesRead);
+                    break;
+                }
+
+                if (useVAD){
+                    byte[] outputBufferByteArray = outputBuffer.toByteArray();
+                    if (outputBufferByteArray.length >= VAD_FRAME_SIZE * 2) {
+                        // Always use the last VAD_FRAME_SIZE * 2 bytes (16 bit) from outputBuffer for VAD
+                        System.arraycopy(outputBufferByteArray, outputBufferByteArray.length - VAD_FRAME_SIZE * 2, vadAudioBuffer, 0, VAD_FRAME_SIZE * 2);
+
+                        isSpeech = vad.isSpeech(vadAudioBuffer);
+                        if (isSpeech) {
+                            if (!isRecording) {
+                                Log.d(TAG, "VAD Speech detected: recording starts");
+                                sendUpdate(MSG_RECORDING);
+                            }
+                            isRecording = true;
+                        } else {
+                            if (isRecording) {
+                                isRecording = false;
+                                mInProgress.set(false);
+                            }
                         }
                     }
+                } else {
+                    if (!isRecording) sendUpdate(MSG_RECORDING);
+                    isRecording = true;
                 }
-            } else {
-                if (!isRecording) sendUpdate(MSG_RECORDING);
-                isRecording = true;
             }
-        }
-        Log.d(TAG, "Total bytes recorded: " + totalBytesRead);
+            Log.d(TAG, "Total bytes recorded: " + totalBytesRead);
 
-        if (useVAD){
-            useVAD = false;
-            vad.close();
-            vad = null;
-            Log.d(TAG, "Closing VAD");
+        } finally {
+            if (audioRecord != null) {
+                try { audioRecord.stop(); } catch (IllegalStateException ignored) { }
+                audioRecord.release();
+            }
+            closeVad();
+            audioManager.stopBluetoothSco();
+            audioManager.setBluetoothScoOn(false);
         }
-        audioRecord.stop();
-        audioRecord.release();
-        audioManager.stopBluetoothSco();
-        audioManager.setBluetoothScoOn(false);
 
         // Save recorded audio data to BufferStore (up to 30 seconds)
         byte[] data = outputBuffer.toByteArray();
-        RecordBuffer.setOutputBuffer(
-                Arrays.copyOf(data, Math.min(data.length, bytesForThirtySeconds))
-        );
+        recordedAudio = Arrays.copyOf(data, Math.min(data.length, bytesForThirtySeconds));
+        if (!closed) RecordBuffer.setOutputBuffer(recordedAudio);
 
         if (totalBytesRead > 6400){  //min 0.2s
             sendUpdate(MSG_RECORDING_DONE);
         } else {
             sendUpdate(MSG_RECORDING_ERROR);
-        }
-
-        // Notify the waiting thread that recording is complete
-        synchronized (fileSavedLock) {
-            fileSavedLock.notify(); // Notify that recording is finished
         }
 
     }

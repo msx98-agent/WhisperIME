@@ -9,5 +9,5 @@ public interface WhisperEngine {
     boolean isInitialized();
     void initialize(String modelPath, String vocabPath, boolean multilingual) throws IOException;
     void deinitialize();
-    WhisperResult processRecordBuffer(Whisper.Action mAction, int mLangToken);
+    WhisperResult processRecordBuffer(Whisper.Action mAction, int mLangToken, byte[] audio);
 }
