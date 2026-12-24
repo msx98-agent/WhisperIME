@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace 'com.whispertflite'
-    compileSdk 35
+    compileSdk 36
 
     lintOptions{
         disable 'MissingTranslation'
     }
     
     defaultConfig {
-        applicationId "org.woheller69.whisper"
+        applicationId "org.woheller69.whisper.personal"
         minSdk 28
         targetSdk 35
         versionCode 40

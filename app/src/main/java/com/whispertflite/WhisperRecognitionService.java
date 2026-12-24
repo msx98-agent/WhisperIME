@@ -78,7 +78,7 @@ public class WhisperRecognitionService extends RecognitionService {
             Log.d(TAG,"StartListening, no language specified");
         }
 
-        checkRecordPermission(callback);
+        if (!checkRecordPermission(callback)) return;
 
         sdcardDataFolder = this.getExternalFilesDir(null);
         selectedTfliteFile = new File(sdcardDataFolder, sp.getString("recognitionServiceModelName", MULTI_LINGUAL_TOP_WORLD_SLOW));
@@ -97,12 +97,18 @@ public class WhisperRecognitionService extends RecognitionService {
             initModel(selectedTfliteFile, callback, langToken);
 
             mRecorder = new Recorder(this);
+            mRecorder.setLevelListener(level -> {
+                try {
+                    callback.rmsChanged(level);
+                } catch (RemoteException e) {
+                    Log.w(TAG, "Voice level callback disconnected", e);
+                }
+            });
             mRecorder.setListener(message -> {
                 if (message.equals(Recorder.MSG_RECORDING)){
                     speechStarted = true;
                     try {
                         callback.beginningOfSpeech();
-                        callback.rmsChanged(10);
                     } catch (RemoteException e) {
                         throw new RuntimeException(e);
                     }
@@ -116,6 +122,11 @@ public class WhisperRecognitionService extends RecognitionService {
                         }
                     } catch (RemoteException e) {
                         throw new RuntimeException(e);
+                    }
+                    try {
+                        if (!recognitionCancelled) callback.endOfSpeech();
+                    } catch (RemoteException e) {
+                        Log.w(TAG, "End of speech callback disconnected", e);
                     }
                     startTranscription();
                 } else if (message.equals(Recorder.MSG_RECORDING_ERROR)) {
@@ -178,9 +189,7 @@ public class WhisperRecognitionService extends RecognitionService {
             @Override
             public void onResultReceived(WhisperResult whisperResult) {
                 if (whisperResult.getResult().trim().length() > 0){
-                    Log.d(TAG, whisperResult.getResult().trim());
                     try {
-                        callback.endOfSpeech();
                         deinitModel();
                         Bundle results = new Bundle();
                         ArrayList<String> resultList = new ArrayList<>();
@@ -197,6 +206,13 @@ public class WhisperRecognitionService extends RecognitionService {
                     } catch (RemoteException e) {
                         throw new RuntimeException(e);
                     }
+                } else {
+                    deinitModel();
+                    try {
+                        callback.error(SpeechRecognizer.ERROR_NO_MATCH);
+                    } catch (RemoteException e) {
+                        Log.w(TAG, "Recognition callback disconnected", e);
+                    }
                 }
             }
         });
@@ -210,22 +226,6 @@ public class WhisperRecognitionService extends RecognitionService {
 
     private void startTranscription() {
         if (!recognitionCancelled){
-            Handler handler = new Handler(Looper.getMainLooper());
-            handler.post(()-> {
-                Toast toast = new Toast(this);
-                toast.setDuration(Toast.LENGTH_SHORT);
-                toast.setText(R.string.processing);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    toast.addCallback(new Toast.Callback() {
-                        @Override
-                        public void onToastHidden() {
-                            super.onToastHidden();
-                            if (mWhisper!=null) toast.show();
-                        }
-                    });
-                }
-                toast.show();
-            });
             mWhisper.setAction(Whisper.ACTION_TRANSCRIBE);
             mWhisper.start();
             Log.d(TAG,"Start Transcription");
@@ -243,7 +243,7 @@ public class WhisperRecognitionService extends RecognitionService {
         }
     }
 
-    private void checkRecordPermission(Callback callback) {
+    private boolean checkRecordPermission(Callback callback) {
         int permission = ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO);
         if (permission != PackageManager.PERMISSION_GRANTED){
             Log.d(TAG,getString(R.string.need_record_audio_permission));
@@ -252,7 +252,9 @@ public class WhisperRecognitionService extends RecognitionService {
             } catch (RemoteException e) {
                 throw new RuntimeException(e);
             }
+            return false;
         }
+        return true;
     }
 
 }

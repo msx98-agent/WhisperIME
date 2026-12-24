@@ -43,6 +43,11 @@ public class Recorder {
     private final AtomicBoolean mInProgress = new AtomicBoolean(false);
 
     private RecorderListener mListener;
+    private java.util.function.Consumer<Float> levelListener;
+
+    public void setLevelListener(java.util.function.Consumer<Float> listener) {
+        levelListener = listener;
+    }
     private final Lock lock = new ReentrantLock();
     private final Condition hasTask = lock.newCondition();
     // Used by stop() to wait until recordAudio() finishes and notifies here
@@ -197,6 +202,18 @@ public class Recorder {
             if (bytesRead > 0) {
                 outputBuffer.write(audioData, 0, bytesRead);
                 totalBytesRead += bytesRead;
+                if (levelListener != null && bytesRead >= 2) {
+                    double sumSquares = 0;
+                    for (int i = 0; i + 1 < bytesRead; i += 2) {
+                        short sample = (short) ((audioData[i] & 0xff) | (audioData[i + 1] << 8));
+                        double normalized = sample / 32768.0;
+                        sumSquares += normalized * normalized;
+                    }
+                    double rms = Math.sqrt(sumSquares / (bytesRead / 2));
+                    double dbFS = 20 * Math.log10(Math.max(rms, 1e-6));
+                    // Conventional SpeechRecognizer meter range, derived from actual PCM.
+                    levelListener.accept((float) Math.max(-2.0, Math.min(10.0, (dbFS + 60.0) / 5.0 - 2.0)));
+                }
             } else {
                 Log.d(TAG, "AudioRecord error, bytes read: " + bytesRead);
                 break;
