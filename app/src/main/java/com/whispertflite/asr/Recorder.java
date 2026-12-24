@@ -7,6 +7,7 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.os.Build;
 import android.util.Log;
 
 import androidx.core.app.ActivityCompat;
@@ -145,7 +146,7 @@ public class Recorder {
                 recordAudio();
             } catch (Exception e) {
                 Log.e(TAG, "Recording error...", e);
-                sendUpdate(e.getMessage());
+                sendUpdate(MSG_RECORDING_ERROR);
             } finally {
                 mInProgress.set(false);
             }
@@ -155,7 +156,7 @@ public class Recorder {
     private void recordAudio() {
         if (ActivityCompat.checkSelfPermission(mContext, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Log.d(TAG, "AudioRecord permission is not granted");
-            sendUpdate(mContext.getString(R.string.need_record_audio_permission));
+            sendUpdate(MSG_RECORDING_ERROR);
             return;
         }
 
@@ -182,6 +183,9 @@ public class Recorder {
                         .build())
                 .setBufferSizeInBytes(bufferSize);
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setContext(mContext);
+        }
         AudioRecord audioRecord = builder.build();
         audioRecord.startRecording();
 

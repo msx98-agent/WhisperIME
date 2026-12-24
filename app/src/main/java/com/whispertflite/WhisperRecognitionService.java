@@ -10,6 +10,8 @@ import static com.whispertflite.MainActivity.MULTILINGUAL_VOCAB_FILE;
 import static com.whispertflite.MainActivity.MULTI_LINGUAL_TOP_WORLD_SLOW;
 
 import android.content.Intent;
+import android.content.Context;
+import android.content.ContextParams;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -96,7 +98,15 @@ public class WhisperRecognitionService extends RecognitionService {
         } else {
             initModel(selectedTfliteFile, callback, langToken);
 
-            mRecorder = new Recorder(this);
+            // Attribute microphone access to the requesting IME, with this service
+            // as the proxy. The caller and service remain subject to Android permissions.
+            Context recordingContext = this;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                recordingContext = createContext(new ContextParams.Builder()
+                        .setNextAttributionSource(callback.getCallingAttributionSource())
+                        .build());
+            }
+            mRecorder = new Recorder(recordingContext);
             mRecorder.setLevelListener(level -> {
                 try {
                     callback.rmsChanged(level);
