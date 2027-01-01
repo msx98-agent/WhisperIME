@@ -1,0 +1,59 @@
+name: WhisperIME personal APK
+
+on:
+  push:
+    branches: [level-meter]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: node:22-bookworm-slim
+    env:
+      GRADLE_USER_HOME: /root/.gradle
+    steps:
+      - name: Install build prerequisites
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl unzip zip && rm -rf /var/lib/apt/lists/*
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: Cache Android SDK packages
+        uses: actions/cache@v3
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-36
+            ${{ env.ANDROID_HOME }}/build-tools/35.0.0
+            ${{ env.ANDROID_HOME }}/build-tools/36.0.0
+          key: android-sdk-v1-${{ runner.os }}-${{ runner.arch }}-api36-bt35.0.0-36.0.0
+      - name: Install required Android SDK packages
+        run: sdkmanager --sdk_root="$ANDROID_HOME" 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0'
+      - name: Cache Gradle
+        uses: actions/cache@v3
+        with:
+          path: |
+            /root/.gradle/caches
+            /root/.gradle/wrapper
+          key: android-gradle-v2-${{ runner.os }}-${{ hashFiles('**/*.gradle', '**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            android-gradle-v2-${{ runner.os }}-
+            android-gradle-v1-${{ runner.os }}-
+      - name: Build personal APK
+        run: java -cp gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain --no-daemon --build-cache :app:assembleDebug
+      - name: Verify and stage APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/*-debug.apk dist/WhisperIME-personal.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose dist/WhisperIME-personal.apk
+          (cd dist && sha256sum WhisperIME-personal.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@v3
+        with:
+          name: WhisperIME-personal
+          path: dist/
