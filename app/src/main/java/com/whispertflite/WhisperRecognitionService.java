@@ -29,7 +29,7 @@ import androidx.preference.PreferenceManager;
 
 import com.github.houbb.opencc4j.util.ZhConverterUtil;
 import com.whispertflite.asr.Recorder;
-import com.whispertflite.asr.Whisper;
+import com.whispertflite.engine.CachedWhisperModel;
 import com.whispertflite.asr.WhisperResult;
 import com.whispertflite.utils.HapticFeedback;
 import com.whispertflite.utils.InputLang;
@@ -46,15 +46,23 @@ public class WhisperRecognitionService extends RecognitionService {
 
     private static final class Session {
         final Callback callback;
-        final Whisper model;
+        final File modelFile;
+        final File vocab;
+        final boolean multilingual;
+        final int language;
         final Recorder recorder;
+        volatile boolean cancelled;
         final boolean simpleChinese;
         boolean speechStarted;
         boolean processing;
 
-        Session(Callback callback, Whisper model, Recorder recorder, boolean simpleChinese) {
+        Session(Callback callback, File modelFile, File vocab, boolean multilingual,
+                int language, Recorder recorder, boolean simpleChinese) {
             this.callback = callback;
-            this.model = model;
+            this.modelFile = modelFile;
+            this.vocab = vocab;
+            this.multilingual = multilingual;
+            this.language = language;
             this.recorder = recorder;
             this.simpleChinese = simpleChinese;
         }
@@ -96,30 +104,14 @@ public class WhisperRecognitionService extends RecognitionService {
         boolean multilingual = !modelFile.getName().endsWith(ENGLISH_ONLY_MODEL_EXTENSION);
         File vocab = new File(folder, multilingual ? MULTILINGUAL_VOCAB_FILE : ENGLISH_ONLY_VOCAB_FILE);
 
-        Whisper whisper = new Whisper(this);
         Recorder recorder = new Recorder(recordingContext);
-        Session session = new Session(callback, whisper, recorder,
+        Session session = new Session(callback, modelFile, vocab, multilingual, langToken, recorder,
                 sp.getBoolean("RecognitionServiceSimpleChinese", false));
         current = session;
         try {
-            whisper.loadModel(modelFile, vocab, multilingual);
-            if (!whisper.isModelLoaded()) {
-                fail(session, ERROR_CLIENT);
-                return;
-            }
-            whisper.setLanguage(langToken);
-            whisper.setListener(new Whisper.WhisperListener() {
-                @Override
-                public void onUpdateReceived(String message) {
-                    if (message.startsWith("Transcription failed"))
-                        handler.post(() -> fail(session, SpeechRecognizer.ERROR_SERVER));
-                }
-
-                @Override
-                public void onResultReceived(WhisperResult result) {
-                    handler.post(() -> finish(session, result));
-                }
-            });
+            // Load the first model while the user is speaking, and reuse it thereafter.
+            CachedWhisperModel.prepare(this, modelFile, vocab, multilingual,
+                    () -> session.cancelled, () -> handler.post(() -> fail(session, ERROR_CLIENT)));
             recorder.setLevelListener(level -> handler.post(() -> {
                 if (current != session || session.processing) return;
                 try { callback.rmsChanged(level); }
@@ -150,13 +142,16 @@ public class WhisperRecognitionService extends RecognitionService {
                 session.recorder.close();
                 HapticFeedback.vibrate(this);
                 if (!session.speechStarted) {
-                    fail(session, ERROR_SPEECH_TIMEOUT);
-                    return;
+                    Log.d(TAG, "VAD did not detect speech; attempting transcription of captured audio");
+                    session.callback.beginningOfSpeech();
                 }
                 session.callback.rmsChanged(-20f);
                 session.callback.endOfSpeech();
-                session.model.setAction(Whisper.ACTION_TRANSCRIBE);
-                session.model.start(session.recorder.getRecordedAudio());
+                CachedWhisperModel.transcribe(this, session.modelFile, session.vocab,
+                        session.multilingual, session.language, session.recorder.getRecordedAudio(),
+                        () -> session.cancelled,
+                        result -> handler.post(() -> finish(session, result)),
+                        () -> handler.post(() -> fail(session, SpeechRecognizer.ERROR_SERVER)));
             } else if (message.equals(Recorder.MSG_RECORDING_ERROR)) {
                 fail(session, SpeechRecognizer.ERROR_AUDIO);
             }
@@ -199,8 +194,8 @@ public class WhisperRecognitionService extends RecognitionService {
     private void release(Session session) {
         if (current != session) return;
         current = null;
+        session.cancelled = true;
         session.recorder.close();
-        session.model.dispose();
     }
 
     @Override

@@ -107,9 +107,9 @@ public class Recorder {
         vad = Vad.builder()
                 .setSampleRate(SampleRate.SAMPLE_RATE_16K)
                 .setFrameSize(FrameSize.FRAME_SIZE_480)
-                .setMode(Mode.VERY_AGGRESSIVE)
+                .setMode(Mode.NORMAL)
                 .setSilenceDurationMs(800)
-                .setSpeechDurationMs(200)
+                .setSpeechDurationMs(90)
                 .build();
         useVAD = true;
         Log.d(TAG, "VAD initialized");
@@ -214,8 +214,6 @@ public class Recorder {
         ByteArrayOutputStream outputBuffer = new ByteArrayOutputStream();
         int totalBytesRead = 0;
         try {
-            audioManager.startBluetoothSco();
-            audioManager.setBluetoothScoOn(true);
             audioRecord = builder.build();
             audioRecord.startRecording();
 
@@ -247,10 +245,9 @@ public class Recorder {
                 }
 
                 if (useVAD){
-                    byte[] outputBufferByteArray = outputBuffer.toByteArray();
-                    if (outputBufferByteArray.length >= VAD_FRAME_SIZE * 2) {
+                    if (bytesRead == VAD_FRAME_SIZE * 2) {
                         // Always use the last VAD_FRAME_SIZE * 2 bytes (16 bit) from outputBuffer for VAD
-                        System.arraycopy(outputBufferByteArray, outputBufferByteArray.length - VAD_FRAME_SIZE * 2, vadAudioBuffer, 0, VAD_FRAME_SIZE * 2);
+                        System.arraycopy(audioData, 0, vadAudioBuffer, 0, VAD_FRAME_SIZE * 2);
 
                         isSpeech = vad.isSpeech(vadAudioBuffer);
                         if (isSpeech) {
@@ -279,8 +276,6 @@ public class Recorder {
                 audioRecord.release();
             }
             closeVad();
-            audioManager.stopBluetoothSco();
-            audioManager.setBluetoothScoOn(false);
         }
 
         // Save recorded audio data to BufferStore (up to 30 seconds)

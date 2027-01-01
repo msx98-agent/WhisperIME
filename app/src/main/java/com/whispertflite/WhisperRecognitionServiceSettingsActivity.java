@@ -136,6 +136,17 @@ public class WhisperRecognitionServiceSettingsActivity extends AppCompatActivity
             editor.apply();
         });
 
+        CheckBox keepReady = new CheckBox(this);
+        keepReady.setText("Keep speech model ready in background");
+        keepReady.setChecked(sp.getBoolean("keepModelReady", false));
+        addContentView(keepReady, new android.widget.FrameLayout.LayoutParams(-2, -2, android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL));
+        keepReady.setOnCheckedChangeListener((button, enabled) -> {
+            sp.edit().putBoolean("keepModelReady", enabled).apply();
+            Intent service = new Intent(this, ResidentModelService.class);
+            if (enabled) ContextCompat.startForegroundService(this, service);
+            else stopService(service);
+        });
+        if (keepReady.isChecked()) ContextCompat.startForegroundService(this, new Intent(this, ResidentModelService.class));
         checkPermissions();
 
     }
